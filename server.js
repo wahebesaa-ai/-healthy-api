@@ -38,6 +38,12 @@ async function init() {
     );
     ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE kv ADD COLUMN IF NOT EXISTS t BIGINT NOT NULL DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS resets (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      hash TEXT NOT NULL,
+      tries INTEGER NOT NULL DEFAULT 0,
+      expires_at TIMESTAMPTZ NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
   `);
   await pool.query(`DELETE FROM sessions WHERE created_at < now() - interval '${SESSION_DAYS} days'`);
@@ -134,8 +140,28 @@ async function credentials(req) {
   return { email, password };
 }
 
+// Sends through a mail service's web API: Render's free plan blocks normal mail ports.
+const MAIL_FROM = process.env.MAIL_FROM || '';
+const mailOn = !!(MAIL_FROM && (process.env.BREVO_API_KEY || process.env.RESEND_API_KEY));
+async function sendCode(to, code) {
+  const subject = 'كود تغيير كلمة السر: ' + code;
+  const text = 'كودك لتغيير كلمة السر في برنامج نمط حياة: ' + code + '\n\nالكود صالح 15 دقيقة. إذا ما طلبته أنت، تجاهل الرسالة وكلمة السر بتضل زي ما هي.';
+  const html = '<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;max-width:440px;margin:auto;padding:24px;color:#1c2a26"><h2 style="margin:0 0 12px">نمط حياة</h2><p>كودك لتغيير كلمة السر:</p><p dir="ltr" style="font-size:34px;font-weight:bold;letter-spacing:8px;text-align:center;background:#e3f1ec;border-radius:14px;padding:16px;margin:16px 0">' + code +
+    '</p><p>الكود صالح 15 دقيقة. إذا ما طلبته أنت، تجاهل الرسالة وكلمة السر بتضل زي ما هي.</p></div>';
+  const brevo = process.env.BREVO_API_KEY;
+  const r = await fetch(process.env.MAIL_URL || (brevo ? 'https://api.brevo.com/v3/smtp/email' : 'https://api.resend.com/emails'), {
+    method: 'POST',
+    headers: Object.assign({ 'Content-Type': 'application/json' }, brevo ? { 'api-key': brevo } : { Authorization: 'Bearer ' + process.env.RESEND_API_KEY }),
+    body: JSON.stringify(brevo
+      ? { sender: { name: 'نمط حياة', email: MAIL_FROM }, to: [{ email: to }], subject, textContent: text, htmlContent: html }
+      : { from: 'نمط حياة <' + MAIL_FROM + '>', to: [to], subject, text, html }),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!r.ok) throw new Error('mail ' + r.status + ' ' + (await r.text()).slice(0, 200));
+}
+
 const routes = {
-  'GET /': async () => ({ ok: true }),
+  'GET /': async () => ({ ok: true, mail: mailOn }),
 
   'POST /api/signup': async (req) => {
     limit('signup ' + address(req), 10, 60);
@@ -158,6 +184,45 @@ const routes = {
     if (!(await passwordMatches(r.rows[0], password))) throw fail(401, 'invalid_credentials');
     tries.delete('email ' + email);
     return { token: await newSession(r.rows[0].id), email };
+  },
+
+  // Emails a 6-digit code. The answer is the same whether or not the email has an account.
+  'POST /api/forgot': async (req) => {
+    if (!mailOn) throw fail(503, 'mail_off');
+    limit('forgot ' + address(req), 10, 60);
+    const { email } = await credentials(req);
+    limit('code ' + email, 3, 15);
+    (async () => {
+      const u = (await pool.query('SELECT id, salt FROM users WHERE email = $1', [email])).rows[0];
+      if (!u) return;
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      await pool.query(
+        `INSERT INTO resets (user_id, hash, tries, expires_at) VALUES ($1, $2, 0, now() + interval '15 minutes')
+         ON CONFLICT (user_id) DO UPDATE SET hash = EXCLUDED.hash, tries = 0, expires_at = EXCLUDED.expires_at`, [u.id, await hashPassword(code, u.salt)]);
+      await sendCode(email, code);
+    })().catch((e) => console.error('reset mail failed:', e.message));
+    return { ok: true };
+  },
+
+  // Five tries per code. A new password signs out every other device.
+  'POST /api/reset': async (req) => {
+    limit('reset ' + address(req), 20, 15);
+    const body = await readBody(req);
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (password.length < 8 || password.length > 200) throw fail(400, 'weak_password');
+    const u = (await pool.query('SELECT id, salt FROM users WHERE email = $1', [email])).rows[0];
+    const r = u && (await pool.query(
+      'UPDATE resets SET tries = tries + 1 WHERE user_id = $1 AND tries < 5 AND expires_at > now() RETURNING hash', [u.id])).rows[0];
+    const given = await hashPassword(String(body.code || '').replace(/\D/g, '').slice(0, 6), u ? u.salt : 'none');
+    if (!r || !crypto.timingSafeEqual(Buffer.from(given, 'hex'), Buffer.from(r.hash, 'hex'))) throw fail(400, 'bad_code');
+    const used = await pool.query('DELETE FROM resets WHERE user_id = $1 AND hash = $2 RETURNING user_id', [u.id, r.hash]);
+    if (!used.rows[0]) throw fail(400, 'bad_code');
+    const salt = crypto.randomBytes(16).toString('hex');
+    await pool.query('UPDATE users SET salt = $2, hash = $3 WHERE id = $1', [u.id, salt, await hashPassword(password, salt)]);
+    await pool.query('DELETE FROM sessions WHERE user_id = $1', [u.id]);
+    tries.delete('email ' + email);
+    return { token: await newSession(u.id), email };
   },
 
   'POST /api/logout': async (req) => {
