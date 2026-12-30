@@ -44,9 +44,90 @@ async function init() {
       tries INTEGER NOT NULL DEFAULT 0,
       expires_at TIMESTAMPTZ NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS push_subs (
+      endpoint TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reminders (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      tag TEXT NOT NULL,
+      at BIGINT NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      PRIMARY KEY (user_id, tag)
+    );
+    CREATE INDEX IF NOT EXISTS reminders_at ON reminders (at);
     CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
   `);
   await pool.query(`DELETE FROM sessions WHERE created_at < now() - interval '${SESSION_DAYS} days'`);
+}
+
+// ---- Push notifications (Web Push: RFC 8291 and RFC 8292) ----
+const b64 = (b) => Buffer.from(b).toString('base64url');
+let vapid = null;
+// The signing key is made once and kept in the database.
+async function loadPushKey() {
+  const e = crypto.createECDH('prime256v1');
+  e.generateKeys();
+  await pool.query("INSERT INTO settings (k, v) VALUES ('vapid', $1) ON CONFLICT (k) DO NOTHING", [b64(e.getPublicKey()) + '.' + b64(Buffer.concat([Buffer.alloc(32), e.getPrivateKey()]).subarray(-32))]);
+  const r = await pool.query("SELECT v FROM settings WHERE k = 'vapid'");
+  const [pub, d] = r.rows[0].v.split('.');
+  const p = Buffer.from(pub, 'base64url');
+  vapid = { pub, key: crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d, x: b64(p.subarray(1, 33)), y: b64(p.subarray(33, 65)) } }) };
+}
+const PUSH_HOSTS = /^(fcm\.googleapis\.com|([\w-]+\.)*push\.apple\.com|([\w-]+\.)*push\.services\.mozilla\.com|([\w-]+\.)*notify\.windows\.com)$/;
+function pushAddress(u) {
+  try {
+    const x = new URL(u);
+    return u.length < 1000 && ((x.protocol === 'https:' && !x.port && PUSH_HOSTS.test(x.hostname)) || (process.env.PUSH_TEST && x.origin === process.env.PUSH_TEST));
+  } catch (e) { return false; }
+}
+function encrypt(sub, text) {
+  const theirs = Buffer.from(sub.p256dh, 'base64url');
+  const e = crypto.createECDH('prime256v1');
+  const mine = e.generateKeys();
+  const hk = (ikm, salt, info, n) => Buffer.from(crypto.hkdfSync('sha256', ikm, salt, info, n));
+  const ikm = hk(e.computeSecret(theirs), Buffer.from(sub.auth, 'base64url'), Buffer.concat([Buffer.from('WebPush: info\0'), theirs, mine]), 32);
+  const salt = crypto.randomBytes(16);
+  const c = crypto.createCipheriv('aes-128-gcm', hk(ikm, salt, 'Content-Encoding: aes128gcm\0', 16), hk(ikm, salt, 'Content-Encoding: nonce\0', 12));
+  const head = Buffer.alloc(5);
+  head.writeUInt32BE(4096);
+  head[4] = 65;
+  return Buffer.concat([salt, head, mine, c.update(Buffer.concat([Buffer.from(text), Buffer.from([2])])), c.final(), c.getAuthTag()]);
+}
+async function push(sub, note) {
+  const t = b64('{"typ":"JWT","alg":"ES256"}') + '.' + b64(JSON.stringify({ aud: new URL(sub.endpoint).origin, exp: Math.floor(Date.now() / 1000) + 43200, sub: 'https://wahebesaa-ai.github.io' }));
+  const sig = crypto.sign('sha256', Buffer.from(t), { key: vapid.key, dsaEncoding: 'ieee-p1363' });
+  const r = await fetch(sub.endpoint, {
+    method: 'POST',
+    headers: { Authorization: 'vapid t=' + t + '.' + b64(sig) + ', k=' + vapid.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '3600', Urgency: 'high' },
+    body: encrypt(sub, JSON.stringify(note)),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (r.status === 404 || r.status === 410) await pool.query('DELETE FROM push_subs WHERE endpoint = $1', [sub.endpoint]);
+  else if (!r.ok) console.error('push refused', r.status, (await r.text()).slice(0, 200));
+  return r.ok;
+}
+// Sends whatever is due. Each reminder is taken out first, so it can never go twice.
+let sending = null;
+function sendDue() {
+  if (!sending) sending = (async () => {
+    const now = Date.now();
+    const due = (await pool.query('DELETE FROM reminders WHERE at <= $1 RETURNING user_id, tag, at, title, body', [now])).rows
+      .filter((r) => now - Number(r.at) < (r.tag === 'test' ? 6 : 1) * 3600000);
+    let sent = 0;
+    for (const r of due) {
+      const subs = (await pool.query('SELECT endpoint, p256dh, auth FROM push_subs WHERE user_id = $1', [r.user_id])).rows;
+      const out = await Promise.all(subs.map((s) => push(s, { title: r.title, body: r.body, tag: r.tag }).catch((e) => { console.error('push failed', e.message); return false; })));
+      sent += out.filter(Boolean).length;
+    }
+    if (due.length) console.log('reminders due ' + due.length + ', delivered ' + sent);
+    return sent;
+  })().finally(() => { sending = null; });
+  return sending;
 }
 
 function hashPassword(password, salt) {
@@ -164,7 +245,54 @@ async function sendCode(to, code) {
 const INVITE = (process.env.SIGNUP_CODE || '').trim().toUpperCase();
 
 const routes = {
-  'GET /': async () => ({ ok: true, mail: mailOn, invite: !!INVITE }),
+  'GET /': async () => ({ ok: true, mail: mailOn, invite: !!INVITE, push: vapid.pub }),
+
+  // Called on a schedule: wakes the free server so that reminders go out on time.
+  'GET /api/tick': async () => { await sendDue(); return { ok: true }; },
+
+  // Turns notifications on for this phone. test: true books a trial one in five minutes.
+  'POST /api/push': async (req) => {
+    const userId = await requireUser(req);
+    limit('push ' + userId, 40, 60);
+    const body = await readBody(req);
+    const s = body.sub || {};
+    const k = s.keys || {};
+    if (!pushAddress(String(s.endpoint || '')) || Buffer.from(String(k.p256dh || ''), 'base64url').length !== 65 || Buffer.from(String(k.auth || ''), 'base64url').length !== 16) throw fail(400, 'bad_push');
+    await pool.query(
+      `INSERT INTO push_subs (endpoint, user_id, p256dh, auth) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth`, [s.endpoint, userId, k.p256dh, k.auth]);
+    if (!body.test) return { ok: true };
+    const at = Date.now() + 5 * 60000;
+    await pool.query(
+      `INSERT INTO reminders (user_id, tag, at, title, body) VALUES ($1, 'test', $2, $3, $4)
+       ON CONFLICT (user_id, tag) DO UPDATE SET at = EXCLUDED.at`, [userId, at, 'الإشعارات شغالة', 'هذا إشعار التجربة. من هلأ بنذكّرك بوجباتك وحركتك بوقتها.']);
+    return { ok: true, at };
+  },
+
+  'POST /api/push/off': async (req) => {
+    const userId = await requireUser(req);
+    const body = await readBody(req);
+    await pool.query('DELETE FROM push_subs WHERE user_id = $1 AND endpoint = $2', [userId, String(body.endpoint || '')]);
+    return { ok: true };
+  },
+
+  // The phone sends its coming reminders, in its own time zone, whenever they change.
+  'PUT /api/reminders': async (req) => {
+    const userId = await requireUser(req);
+    const body = await readBody(req);
+    const now = Date.now();
+    const seen = new Set();
+    const rows = (Array.isArray(body.list) ? body.list : []).slice(0, 80)
+      .map((r) => ({ tag: String((r && r.tag) || ''), at: Math.floor(Number(r && r.at)), title: String((r && r.title) || '').slice(0, 80), body: String((r && r.body) || '').slice(0, 200) }))
+      .filter((r) => /^d-[\w-]{1,40}$/.test(r.tag) && r.at > now && r.at < now + 10 * 86400000 && r.title && !seen.has(r.tag) && seen.add(r.tag));
+    await pool.query("DELETE FROM reminders WHERE user_id = $1 AND tag <> 'test' AND at > $2", [userId, now]);
+    if (rows.length) await pool.query(
+      `INSERT INTO reminders (user_id, tag, at, title, body)
+       SELECT $1::int, x.tag, x.at, x.title, x.body FROM unnest($2::text[], $3::bigint[], $4::text[], $5::text[]) AS x(tag, at, title, body)
+       ON CONFLICT (user_id, tag) DO UPDATE SET at = EXCLUDED.at, title = EXCLUDED.title, body = EXCLUDED.body`,
+      [userId, rows.map((r) => r.tag), rows.map((r) => r.at), rows.map((r) => r.title), rows.map((r) => r.body)]);
+    return { saved: rows.length };
+  },
 
   'POST /api/signup': async (req) => {
     limit('signup ' + address(req), 10, 60);
@@ -286,7 +414,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 init()
+  .then(loadPushKey)
   .then(() => {
+    setInterval(() => sendDue().catch((e) => console.error('reminders', e.message)), 20000);
     const port = process.env.PORT || 10000;
     server.listen(port, () => console.log('listening on ' + port));
   })
