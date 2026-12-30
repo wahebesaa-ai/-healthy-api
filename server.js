@@ -5,9 +5,17 @@ const { Pool } = require('pg');
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.PGSSL ? { rejectUnauthorized: false } : undefined
+  ssl: process.env.PGSSL ? { rejectUnauthorized: false } : undefined,
+  max: 5
 });
-const ORIGIN = process.env.ALLOWED_ORIGIN || '*';
+// A dropped idle connection must not stop the server.
+pool.on('error', (e) => console.error('db connection', e.message));
+
+const ORIGINS = (process.env.ALLOWED_ORIGIN || '*').split(',').map((s) => s.trim().replace(/\/$/, ''));
+const SESSION_DAYS = 90;
+const MAX_KEYS = 3000;
+const MAX_VALUE = 100000;
+const MAX_BODY = 2000000;
 
 async function init() {
   await pool.query(`
@@ -28,7 +36,11 @@ async function init() {
       v TEXT NOT NULL,
       PRIMARY KEY (user_id, k)
     );
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+    ALTER TABLE kv ADD COLUMN IF NOT EXISTS t BIGINT NOT NULL DEFAULT 0;
+    CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
   `);
+  await pool.query(`DELETE FROM sessions WHERE created_at < now() - interval '${SESSION_DAYS} days'`);
 }
 
 function hashPassword(password, salt) {
@@ -36,17 +48,28 @@ function hashPassword(password, salt) {
     crypto.scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
   });
 }
+async function passwordMatches(user, password) {
+  // Unknown emails do the same work, so timing does not reveal who has an account.
+  const hash = await hashPassword(password, user ? user.salt : 'none');
+  return !!user && crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(user.hash, 'hex'));
+}
+// Only a fingerprint of the session token is stored.
+function fingerprint(token) { return crypto.createHash('sha256').update(token).digest('hex'); }
 
-function send(res, status, body) {
+function fail(status, error) { const e = new Error(error); e.status = status; return e; }
+
+function send(req, res, status, body) {
+  if (res.headersSent || res.destroyed) return;
+  const origin = req.headers.origin;
   const headers = {
-    'Access-Control-Allow-Origin': ORIGIN,
+    'Access-Control-Allow-Origin': ORIGINS.includes('*') ? '*' : ORIGINS.includes(origin) ? origin : ORIGINS[0],
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS'
+    'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
+    'Access-Control-Max-Age': '86400',
+    'Cache-Control': 'no-store',
+    Vary: 'Origin'
   };
-  if (status === 204) {
-    res.writeHead(204, headers);
-    return res.end();
-  }
+  if (status === 204) { res.writeHead(204, headers); return res.end(); }
   headers['Content-Type'] = 'application/json; charset=utf-8';
   res.writeHead(status, headers);
   res.end(JSON.stringify(body));
@@ -54,115 +77,142 @@ function send(res, status, body) {
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const parts = [];
+    let size = 0;
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 2000000) {
-        reject(new Error('too_large'));
-        req.destroy();
-      }
+      size += chunk.length;
+      if (size > MAX_BODY) { reject(fail(413, 'too_large')); req.resume(); return; }
+      parts.push(chunk);
     });
     req.on('end', () => {
-      try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); }
+      try {
+        const o = size ? JSON.parse(Buffer.concat(parts).toString('utf8')) : {};
+        if (!o || typeof o !== 'object' || Array.isArray(o)) throw new Error();
+        resolve(o);
+      } catch (e) { reject(fail(400, 'bad_json')); }
     });
     req.on('error', reject);
   });
 }
 
-async function userIdFromRequest(req) {
-  const h = req.headers.authorization || '';
-  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
-  if (!token) return null;
-  const r = await pool.query('SELECT user_id FROM sessions WHERE token = $1', [token]);
-  return r.rows[0] ? r.rows[0].user_id : null;
+// Limits repeated attempts, by address and by email.
+const tries = new Map();
+function limit(key, max, minutes) {
+  const now = Date.now();
+  const e = tries.get(key);
+  if (!e || e.until < now) { tries.set(key, { n: 1, until: now + minutes * 60000 }); return; }
+  if (++e.n > max) throw fail(429, 'too_many');
+}
+setInterval(() => { const now = Date.now(); for (const [k, e] of tries) if (e.until < now) tries.delete(k); }, 60000).unref();
+function address(req) {
+  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
 }
 
+function tokenOf(req) {
+  const h = req.headers.authorization || '';
+  return h.startsWith('Bearer ') ? h.slice(7) : '';
+}
+async function requireUser(req) {
+  const token = tokenOf(req);
+  if (token) {
+    const r = await pool.query(
+      `SELECT user_id FROM sessions WHERE token = $1 AND created_at > now() - interval '${SESSION_DAYS} days'`, [fingerprint(token)]);
+    if (r.rows[0]) return r.rows[0].user_id;
+  }
+  throw fail(401, 'unauthorized');
+}
 async function newSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  await pool.query('INSERT INTO sessions (token, user_id) VALUES ($1, $2)', [token, userId]);
+  await pool.query('INSERT INTO sessions (token, user_id) VALUES ($1, $2)', [fingerprint(token), userId]);
   return token;
 }
+async function credentials(req) {
+  const body = await readBody(req);
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  if (password.length > 200) throw fail(400, 'weak_password');
+  return { email, password };
+}
+
+const routes = {
+  'GET /': async () => ({ ok: true }),
+
+  'POST /api/signup': async (req) => {
+    limit('signup ' + address(req), 10, 60);
+    const { email, password } = await credentials(req);
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw fail(400, 'invalid_email');
+    if (password.length < 8) throw fail(400, 'weak_password');
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = await hashPassword(password, salt);
+    const r = await pool.query(
+      'INSERT INTO users (email, salt, hash) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING RETURNING id', [email, salt, hash]);
+    if (!r.rows[0]) throw fail(409, 'email_taken');
+    return { token: await newSession(r.rows[0].id), email };
+  },
+
+  'POST /api/login': async (req) => {
+    limit('login ' + address(req), 30, 15);
+    const { email, password } = await credentials(req);
+    limit('email ' + email, 10, 15);
+    const r = await pool.query('SELECT id, salt, hash FROM users WHERE email = $1', [email]);
+    if (!(await passwordMatches(r.rows[0], password))) throw fail(401, 'invalid_credentials');
+    tries.delete('email ' + email);
+    return { token: await newSession(r.rows[0].id), email };
+  },
+
+  'POST /api/logout': async (req) => {
+    if (tokenOf(req)) await pool.query('DELETE FROM sessions WHERE token = $1', [fingerprint(tokenOf(req))]);
+    return { ok: true };
+  },
+
+  // Deletes the account and everything stored for it. Needs the password again.
+  'POST /api/delete': async (req) => {
+    const userId = await requireUser(req);
+    limit('delete ' + userId, 10, 15);
+    const { password } = await credentials(req);
+    const r = await pool.query('SELECT salt, hash FROM users WHERE id = $1', [userId]);
+    if (!(await passwordMatches(r.rows[0], password))) throw fail(403, 'invalid_credentials');
+    await pool.query('DELETE FROM users WHERE id = $1', [userId]);
+    return { ok: true };
+  },
+
+  'GET /api/data': async (req) => {
+    const userId = await requireUser(req);
+    const r = await pool.query('SELECT k, v FROM kv WHERE user_id = $1', [userId]);
+    const data = {};
+    r.rows.forEach((row) => { data[row.k] = row.v; });
+    return { data };
+  },
+
+  // t holds when each value was changed on the device. An older change never replaces a newer one.
+  'PUT /api/data': async (req) => {
+    const userId = await requireUser(req);
+    const body = await readBody(req);
+    const now = Date.now();
+    const times = body.t && typeof body.t === 'object' ? body.t : {};
+    const rows = Object.entries(body.data && typeof body.data === 'object' ? body.data : {})
+      .filter(([k, v]) => /^hd-[\w-]{1,60}$/.test(k) && typeof v === 'string' && v.length <= MAX_VALUE);
+    if (!rows.length) return { saved: 0 };
+    const c = await pool.query('SELECT count(*)::int AS n FROM kv WHERE user_id = $1 AND NOT (k = ANY($2::text[]))', [userId, rows.map((r) => r[0])]);
+    if (Number(c.rows[0].n) + rows.length > MAX_KEYS) throw fail(413, 'too_large');
+    await pool.query(
+      `INSERT INTO kv (user_id, k, v, t)
+       SELECT $1::int, x.k, x.v, x.t FROM unnest($2::text[], $3::text[], $4::bigint[]) AS x(k, v, t)
+       ON CONFLICT (user_id, k) DO UPDATE SET v = EXCLUDED.v, t = EXCLUDED.t WHERE EXCLUDED.t >= kv.t`,
+      [userId, rows.map((r) => r[0]), rows.map((r) => r[1]), rows.map(([k]) => Math.floor(Math.min(now, Number(times[k]) || now)))]);
+    return { saved: rows.length };
+  }
+};
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') return send(res, 204);
-  const url = new URL(req.url, 'http://localhost');
-
   try {
-    if (req.method === 'GET' && url.pathname === '/') {
-      return send(res, 200, { ok: true });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/signup') {
-      const body = await readBody(req);
-      const email = String(body.email || '').trim().toLowerCase();
-      const password = String(body.password || '');
-      if (!/^\S+@\S+\.\S+$/.test(email)) return send(res, 400, { error: 'invalid_email' });
-      if (password.length < 6) return send(res, 400, { error: 'weak_password' });
-
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = await hashPassword(password, salt);
-      let r;
-      try {
-        r = await pool.query('INSERT INTO users (email, salt, hash) VALUES ($1, $2, $3) RETURNING id', [email, salt, hash]);
-      } catch (e) {
-        if (e.code === '23505') return send(res, 409, { error: 'email_taken' });
-        throw e;
-      }
-      const token = await newSession(r.rows[0].id);
-      return send(res, 200, { token, email });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/login') {
-      const body = await readBody(req);
-      const email = String(body.email || '').trim().toLowerCase();
-      const password = String(body.password || '');
-      const r = await pool.query('SELECT id, salt, hash FROM users WHERE email = $1', [email]);
-      const user = r.rows[0];
-      if (!user) return send(res, 401, { error: 'invalid_credentials' });
-      const hash = await hashPassword(password, user.salt);
-      const ok = crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(user.hash, 'hex'));
-      if (!ok) return send(res, 401, { error: 'invalid_credentials' });
-      const token = await newSession(user.id);
-      return send(res, 200, { token, email });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/logout') {
-      const h = req.headers.authorization || '';
-      if (h.startsWith('Bearer ')) {
-        await pool.query('DELETE FROM sessions WHERE token = $1', [h.slice(7)]);
-      }
-      return send(res, 200, { ok: true });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/data') {
-      const userId = await userIdFromRequest(req);
-      if (!userId) return send(res, 401, { error: 'unauthorized' });
-      const r = await pool.query('SELECT k, v FROM kv WHERE user_id = $1', [userId]);
-      const data = {};
-      r.rows.forEach((row) => { data[row.k] = row.v; });
-      return send(res, 200, { data });
-    }
-
-    if (req.method === 'PUT' && url.pathname === '/api/data') {
-      const userId = await userIdFromRequest(req);
-      if (!userId) return send(res, 401, { error: 'unauthorized' });
-      const body = await readBody(req);
-      const entries = Object.entries(body.data || {}).filter(([k, v]) =>
-        k.indexOf('hd-') === 0 && typeof v === 'string'
-      );
-      for (const [k, v] of entries) {
-        await pool.query(
-          'INSERT INTO kv (user_id, k, v) VALUES ($1, $2, $3) ON CONFLICT (user_id, k) DO UPDATE SET v = EXCLUDED.v',
-          [userId, k, v]
-        );
-      }
-      return send(res, 200, { saved: entries.length });
-    }
-
-    return send(res, 404, { error: 'not_found' });
+    if (req.method === 'OPTIONS') return send(req, res, 204);
+    const route = routes[req.method + ' ' + String(req.url).split('?')[0]];
+    if (!route) throw fail(404, 'not_found');
+    send(req, res, 200, await route(req));
   } catch (e) {
-    console.error(e);
-    return send(res, 500, { error: 'server_error' });
+    if (!e.status) console.error(e);
+    send(req, res, e.status || 500, { error: e.status ? e.message : 'server_error' });
   }
 });
 
