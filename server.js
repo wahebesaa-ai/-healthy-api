@@ -137,7 +137,7 @@ async function credentials(req) {
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
   if (password.length > 200) throw fail(400, 'weak_password');
-  return { email, password };
+  return { email, password, invite: fingerprint(String(body.invite || '').trim().toUpperCase()) };
 }
 
 // Sends through a mail service's web API: Render's free plan blocks normal mail ports.
@@ -160,12 +160,16 @@ async function sendCode(to, code) {
   if (!r.ok) throw new Error('mail ' + r.status + ' ' + (await r.text()).slice(0, 200));
 }
 
+// When set, only people who were given this code can open an account.
+const INVITE = (process.env.SIGNUP_CODE || '').trim().toUpperCase();
+
 const routes = {
-  'GET /': async () => ({ ok: true, mail: mailOn }),
+  'GET /': async () => ({ ok: true, mail: mailOn, invite: !!INVITE }),
 
   'POST /api/signup': async (req) => {
     limit('signup ' + address(req), 10, 60);
-    const { email, password } = await credentials(req);
+    const { email, password, invite } = await credentials(req);
+    if (INVITE && invite !== fingerprint(INVITE)) throw fail(403, 'bad_invite');
     if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw fail(400, 'invalid_email');
     if (password.length < 8) throw fail(400, 'weak_password');
     const salt = crypto.randomBytes(16).toString('hex');
