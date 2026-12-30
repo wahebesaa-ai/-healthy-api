@@ -417,6 +417,9 @@ init()
   .then(loadPushKey)
   .then(() => {
     setInterval(() => sendDue().catch((e) => console.error('reminders', e.message)), 20000);
+    // A free server sleeps after 15 quiet minutes and would miss reminders. One visit every 10 minutes keeps it up.
+    const self = process.env.RENDER_EXTERNAL_URL;
+    if (self) setInterval(() => fetch(self, { signal: AbortSignal.timeout(20000) }).catch((e) => console.error('self visit', e.message)), 600000);
     const port = process.env.PORT || 10000;
     server.listen(port, () => console.log('listening on ' + port));
   })
