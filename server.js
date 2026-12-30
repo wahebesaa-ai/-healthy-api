@@ -59,6 +59,10 @@ async function init() {
       body TEXT NOT NULL,
       PRIMARY KEY (user_id, tag)
     );
+    ALTER TABLE reminders ADD COLUMN IF NOT EXISTS every INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE reminders ADD COLUMN IF NOT EXISTS until BIGINT NOT NULL DEFAULT 0;
+    ALTER TABLE reminders ADD COLUMN IF NOT EXISTS title2 TEXT NOT NULL DEFAULT '';
+    ALTER TABLE reminders ADD COLUMN IF NOT EXISTS body2 TEXT NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS reminders_at ON reminders (at);
     CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
   `);
@@ -103,7 +107,7 @@ async function push(sub, note) {
   const sig = crypto.sign('sha256', Buffer.from(t), { key: vapid.key, dsaEncoding: 'ieee-p1363' });
   const r = await fetch(sub.endpoint, {
     method: 'POST',
-    headers: { Authorization: 'vapid t=' + t + '.' + b64(sig) + ', k=' + vapid.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '3600', Urgency: 'high' },
+    headers: { Authorization: 'vapid t=' + t + '.' + b64(sig) + ', k=' + vapid.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: note.tag === 'test' ? '3600' : '900', Urgency: 'high' },
     body: encrypt(sub, JSON.stringify(note)),
     signal: AbortSignal.timeout(15000)
   });
@@ -116,8 +120,19 @@ let sending = null;
 function sendDue() {
   if (!sending) sending = (async () => {
     const now = Date.now();
-    const due = (await pool.query('DELETE FROM reminders WHERE at <= $1 RETURNING user_id, tag, at, title, body', [now])).rows
-      .filter((r) => now - Number(r.at) < (r.tag === 'test' ? 6 : 1) * 3600000);
+    const cols = 'user_id, tag, at, title, body, every, until, title2, body2';
+    const taken = (await pool.query('DELETE FROM reminders WHERE at <= $1 RETURNING ' + cols, [now])).rows
+      .map((r) => Object.assign(r, { at: Number(r.at), until: Number(r.until), every: Number(r.every) }));
+    // Repeating ones are booked again until their end; the phone cancels them once the step is done.
+    for (const r of taken) {
+      if (!r.every) continue;
+      let next = r.at;
+      while (next <= now) next += r.every * 60000;
+      if (next < r.until) await pool.query(
+        `INSERT INTO reminders (user_id, tag, at, title, body, every, until, title2, body2) VALUES ($1, $2, $3, $4, $5, $6, $7, $4, $5)
+         ON CONFLICT (user_id, tag) DO NOTHING`, [r.user_id, r.tag, next, r.title2, r.body2, r.every, r.until]);
+    }
+    const due = taken.filter((r) => (r.every ? now < r.until && now - r.at < r.every * 60000 : now - r.at < (r.tag === 'test' ? 6 : 1) * 3600000));
     let sent = 0;
     for (const r of due) {
       const subs = (await pool.query('SELECT endpoint, p256dh, auth FROM push_subs WHERE user_id = $1', [r.user_id])).rows;
@@ -283,14 +298,16 @@ const routes = {
     const now = Date.now();
     const seen = new Set();
     const rows = (Array.isArray(body.list) ? body.list : []).slice(0, 80)
-      .map((r) => ({ tag: String((r && r.tag) || ''), at: Math.floor(Number(r && r.at)), title: String((r && r.title) || '').slice(0, 80), body: String((r && r.body) || '').slice(0, 200) }))
+      .map((r) => ({ tag: String((r && r.tag) || ''), at: Math.floor(Number(r && r.at)), title: String((r && r.title) || '').slice(0, 80), body: String((r && r.body) || '').slice(0, 200),
+        every: Math.floor(Number(r && r.every)) || 0, until: Math.floor(Number(r && r.until)) || 0, title2: String((r && r.title2) || '').slice(0, 80), body2: String((r && r.body2) || '').slice(0, 200) }))
+      .map((r) => (r.every >= 10 && r.every <= 120 && r.until > r.at && r.until < r.at + 12 * 3600000 && r.title2 ? r : Object.assign(r, { every: 0, until: 0 })))
       .filter((r) => /^d-[\w-]{1,40}$/.test(r.tag) && r.at > now && r.at < now + 10 * 86400000 && r.title && !seen.has(r.tag) && seen.add(r.tag));
-    await pool.query("DELETE FROM reminders WHERE user_id = $1 AND tag <> 'test' AND at > $2", [userId, now]);
+    await pool.query("DELETE FROM reminders WHERE user_id = $1 AND tag <> 'test'", [userId]);
     if (rows.length) await pool.query(
-      `INSERT INTO reminders (user_id, tag, at, title, body)
-       SELECT $1::int, x.tag, x.at, x.title, x.body FROM unnest($2::text[], $3::bigint[], $4::text[], $5::text[]) AS x(tag, at, title, body)
-       ON CONFLICT (user_id, tag) DO UPDATE SET at = EXCLUDED.at, title = EXCLUDED.title, body = EXCLUDED.body`,
-      [userId, rows.map((r) => r.tag), rows.map((r) => r.at), rows.map((r) => r.title), rows.map((r) => r.body)]);
+      `INSERT INTO reminders (user_id, tag, at, title, body, every, until, title2, body2)
+       SELECT $1::int, x.* FROM unnest($2::text[], $3::bigint[], $4::text[], $5::text[], $6::int[], $7::bigint[], $8::text[], $9::text[]) AS x(tag, at, title, body, every, until, title2, body2)
+       ON CONFLICT (user_id, tag) DO NOTHING`,
+      [userId].concat(['tag', 'at', 'title', 'body', 'every', 'until', 'title2', 'body2'].map((c) => rows.map((r) => r[c]))));
     return { saved: rows.length };
   },
 
