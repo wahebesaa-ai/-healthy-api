@@ -45,6 +45,11 @@ async function init() {
       expires_at TIMESTAMPTZ NOT NULL
     );
     CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS health_keys (
+      fp TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
     CREATE TABLE IF NOT EXISTS push_subs (
       endpoint TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -440,6 +445,36 @@ const routes = {
     const r = await pool.query('SELECT salt, hash FROM users WHERE id = $1', [userId]);
     if (!(await passwordMatches(r.rows[0], password))) throw fail(403, 'invalid_credentials');
     await pool.query('DELETE FROM users WHERE id = $1', [userId]);
+    return { ok: true };
+  },
+
+  // Makes the key the iPhone Shortcut uses to send Health data. Only a fingerprint of it is stored.
+  'POST /api/health-key': async (req) => {
+    const userId = await requireUser(req);
+    limit('health-key ' + userId, 10, 60);
+    const key = crypto.randomBytes(24).toString('base64url');
+    await pool.query('DELETE FROM health_keys WHERE user_id = $1', [userId]);
+    await pool.query('INSERT INTO health_keys (fp, user_id) VALUES ($1, $2)', [fingerprint(key), userId]);
+    return { key };
+  },
+
+  // Daily totals sent by the Shortcut: steps, km, kcal, minutes for one day. Stored as a normal app value.
+  'POST /api/health': async (req) => {
+    const body = await readBody(req);
+    const key = String(body.key || '');
+    if (!/^[\w-]{20,80}$/.test(key)) throw fail(401, 'unauthorized');
+    const r = await pool.query('SELECT user_id FROM health_keys WHERE fp = $1', [fingerprint(key)]);
+    if (!r.rows[0]) throw fail(401, 'unauthorized');
+    const userId = r.rows[0].user_id;
+    limit('health ' + userId, 60, 60);
+    const day = String(body.day || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw fail(400, 'bad_day');
+    const num = (v, max) => { const n = Number(v); return Number.isFinite(n) && n >= 0 && n <= max ? Math.round(n * 100) / 100 : 0; };
+    const value = JSON.stringify({ steps: num(body.steps, 200000), km: num(body.km, 500), kcal: num(body.kcal, 20000), min: num(body.min, 1440), at: Date.now() });
+    await pool.query(
+      `INSERT INTO kv (user_id, k, v, t) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, k) DO UPDATE SET v = EXCLUDED.v, t = EXCLUDED.t`,
+      [userId, 'hd-health-' + day, value, Date.now()]);
     return { ok: true };
   },
 
